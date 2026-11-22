@@ -173,6 +173,25 @@ export interface GlobalSetting {
   updatedAt: string;
 }
 
+export interface AdminEmailSettings {
+  config: {
+    host: string;
+    port: number;
+    secure: boolean;
+    username: string;
+    authMode: 'password' | 'microsoft-oauth2';
+    oauthClientId: string;
+    fromName: string;
+    fromEmail: string;
+    replyTo: string;
+    passwordConfigured: boolean;
+  };
+  transactionTemplate: {
+    subject: string;
+    body: string;
+  };
+}
+
 export interface SpotHolding {
   coin: string;
   symbol: string;

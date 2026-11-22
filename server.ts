@@ -2,19 +2,18 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import { createClient } from '@supabase/supabase-js';
+import nodemailer from 'nodemailer';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import crypto from 'crypto';
 import { normalizeCountry } from './src/lib/countries';
+import type { GlobalSetting } from './src/types';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
 // ── Supabase Client ───────────────────────────────────────────────────────────
-// The service-role key grants full read/write access to the database, so it is
-// read from the environment only. A previous version had the live key committed
-// as a fallback, which exposed the whole database to anyone with repo access.
-// Refuse to boot rather than silently running without persistence.
+//
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://edpbhfxkflgtqgygjfyg.supabase.co';
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
 
@@ -69,6 +68,268 @@ const openSecret = (sealed: string | null | undefined): string | null => {
     return null;
   }
 };
+
+const EMAIL_CONFIG_SETTING_KEY = 'email.smtp_config';
+const EMAIL_TEMPLATE_SETTING_KEY = 'email.transaction_template';
+const EMAIL_OAUTH_DEVICE_SETTING_PREFIX = 'email.oauth_device.';
+const EMAIL_CONFIG_KEY = crypto
+  .createHash('sha256')
+  .update(process.env.EMAIL_CONFIG_SECRET || `${SUPABASE_SERVICE_KEY}:email-config`)
+  .digest();
+
+interface SmtpEmailConfig {
+  host: string;
+  port: number;
+  secure: boolean;
+  username: string;
+  authMode: 'password' | 'microsoft-oauth2';
+  fromName: string;
+  fromEmail: string;
+  replyTo: string;
+}
+
+interface StoredSmtpEmailConfig extends SmtpEmailConfig {
+  oauthClientId?: string;
+  passwordCiphertext?: string;
+  refreshTokenCiphertext?: string;
+}
+
+interface TransactionEmailTemplate {
+  subject: string;
+  body: string;
+}
+
+const DEFAULT_TRANSACTION_EMAIL_TEMPLATE: TransactionEmailTemplate = {
+  subject: 'Your {{type}} transaction was {{status}}',
+  body: [
+    'Hello {{name}},',
+    '',
+    'There is an update to your {{type}} transaction.',
+    '',
+    'Status: {{status}}',
+    'Amount: {{amount}} {{asset}}',
+    'Reference: {{reference}}',
+    'Date: {{date}}',
+    'Reason: {{reason}}',
+    '',
+    'If you have questions, please contact our support team.',
+    '',
+    'Regards,',
+    'Nexo Finance Operations',
+  ].join('\n'),
+};
+
+const encryptEmailPassword = (password: string): string => {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', EMAIL_CONFIG_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+  return `email1.${iv.toString('base64url')}.${cipher.getAuthTag().toString('base64url')}.${encrypted.toString('base64url')}`;
+};
+
+const encryptEmailCredential = encryptEmailPassword;
+
+const decryptEmailPassword = (value: string): string => {
+  const [version, iv, tag, encrypted] = value.split('.');
+  if (version !== 'email1' || !iv || !tag || !encrypted) {
+    throw new Error('Stored email credential has an unsupported format.');
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', EMAIL_CONFIG_KEY, Buffer.from(iv, 'base64url'));
+  decipher.setAuthTag(Buffer.from(tag, 'base64url'));
+  return Buffer.concat([
+    decipher.update(Buffer.from(encrypted, 'base64url')),
+    decipher.final(),
+  ]).toString('utf8');
+};
+
+const readEmailSetting = async (key: string): Promise<string | null> => {
+  const { data, error } = await db
+    .from('global_settings')
+    .select('value')
+    .eq('key', key)
+    .maybeSingle();
+  if (error) throw error;
+  return typeof data?.value === 'string' ? data.value : null;
+};
+
+const writeEmailSetting = async (key: string, value: string, description: string) => {
+  const { error } = await db
+    .from('global_settings')
+    .upsert([{ key, value, description, updated_at: new Date().toISOString() }], { onConflict: 'key' });
+  if (error) throw error;
+};
+
+const deleteEmailSetting = async (key: string) => {
+  const { error } = await db.from('global_settings').delete().eq('key', key);
+  if (error) throw error;
+};
+
+const readStoredSmtpConfig = async (): Promise<StoredSmtpEmailConfig | null> => {
+  const value = await readEmailSetting(EMAIL_CONFIG_SETTING_KEY);
+  if (!value) return null;
+  const config = JSON.parse(value) as StoredSmtpEmailConfig;
+  if (!config || typeof config !== 'object' ||
+      (config.authMode !== 'password' && config.authMode !== 'microsoft-oauth2')) {
+    throw new Error('Stored SMTP configuration is invalid.');
+  }
+  return config;
+};
+
+const readTransactionEmailTemplate = async (): Promise<TransactionEmailTemplate> => {
+  const value = await readEmailSetting(EMAIL_TEMPLATE_SETTING_KEY);
+  if (!value) return DEFAULT_TRANSACTION_EMAIL_TEMPLATE;
+  const template = JSON.parse(value) as TransactionEmailTemplate;
+  if (typeof template?.subject !== 'string' || typeof template?.body !== 'string') {
+    throw new Error('Stored transaction email template is invalid.');
+  }
+  return template;
+};
+
+const getMicrosoftAccessToken = async (config: StoredSmtpEmailConfig): Promise<string> => {
+  if (!config.oauthClientId || !config.refreshTokenCiphertext) {
+    throw new Error('Microsoft OAuth is not connected.');
+  }
+  const body = new URLSearchParams({
+    client_id: config.oauthClientId,
+    grant_type: 'refresh_token',
+    refresh_token: decryptEmailPassword(config.refreshTokenCiphertext),
+    scope: 'https://outlook.office.com/SMTP.Send offline_access',
+  });
+  const response = await fetch('https://login.microsoftonline.com/consumers/oauth2/v2.0/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body,
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || typeof result.access_token !== 'string') {
+    throw new Error('Microsoft could not refresh the SMTP access token.');
+  }
+
+  if (typeof result.refresh_token === 'string') {
+    config.refreshTokenCiphertext = encryptEmailCredential(result.refresh_token);
+    await writeEmailSetting(
+      EMAIL_CONFIG_SETTING_KEY,
+      JSON.stringify(config),
+      'Encrypted SMTP email delivery settings'
+    );
+  }
+  return result.access_token;
+};
+
+const createSmtpTransport = async (config: StoredSmtpEmailConfig) => {
+  const auth = config.authMode === 'microsoft-oauth2'
+    ? {
+        type: 'OAuth2' as const,
+        user: config.username,
+        accessToken: await getMicrosoftAccessToken(config),
+      }
+    : {
+        user: config.username,
+        pass: config.passwordCiphertext ? decryptEmailPassword(config.passwordCiphertext) : '',
+      };
+  return nodemailer.createTransport({
+    host: config.host,
+    port: config.port,
+    secure: config.secure,
+    auth,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+  });
+};
+
+const escapeHtml = (value: string) =>
+  value.replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[character] || character);
+
+const renderEmailTemplate = (
+  value: string,
+  variables: Record<string, string>
+) => value.replace(/\{\{([a-zA-Z]+)\}\}/g, (placeholder, key: string) =>
+  Object.prototype.hasOwnProperty.call(variables, key) ? variables[key] : placeholder
+);
+
+const brandedEmailHtml = (body: string, fromName: string) => {
+  const safeBody = escapeHtml(body).replace(/\r?\n/g, '<br>');
+  const safeBrand = escapeHtml(fromName);
+  return `<!doctype html><html><body style="margin:0;background:#f3f5f7;font-family:Arial,sans-serif;color:#17202a"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 12px;background:#f3f5f7"><tr><td align="center"><table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#fff;border-radius:12px;overflow:hidden"><tr><td style="padding:24px 32px;background:#07111f;color:#fff"><img src="https://nexofinance.pages.dev/icon-512.png" width="42" height="42" alt="Nexo Finance" style="vertical-align:middle;border-radius:8px;margin-right:12px"><strong style="font-size:20px;vertical-align:middle">Nexo Finance</strong></td></tr><tr><td style="padding:32px;line-height:1.7;font-size:15px">${safeBody}</td></tr><tr><td style="padding:18px 32px;background:#f7f9fb;color:#657080;font-size:12px">This is an automated message from ${safeBrand}. Please do not reply to this address.</td></tr></table></td></tr></table></body></html>`;
+};
+
+const sendConfiguredEmail = async (to: string, subject: string, body: string) => {
+  const config = await readStoredSmtpConfig();
+  if (!config) throw new Error('SMTP email is not configured.');
+
+  const transport = await createSmtpTransport(config);
+  await transport.sendMail({
+    from: { name: config.fromName, address: config.fromEmail },
+    to,
+    replyTo: config.replyTo || undefined,
+    subject,
+    text: body,
+    html: brandedEmailHtml(body, config.fromName),
+  });
+};
+
+const sendTransactionStatusNotification = async (tx: any, status: string, reason: string) => {
+  try {
+    const [template, userResult] = await Promise.all([
+      readTransactionEmailTemplate(),
+      db.from('users').select('email,full_name').eq('uid', tx.user_id || tx.userId).maybeSingle(),
+    ]);
+    const user = userResult.data || usersStore.find((candidate) =>
+      candidate.uid === (tx.user_id || tx.userId)
+    );
+    const recipient = user?.email || tx.user_email || tx.userEmail;
+    if (!recipient) return { sent: false, error: 'The transaction has no customer email address.' };
+
+    const amount = Number(tx.amount) || 0;
+    const asset = String(tx.coin || '');
+    const variables = {
+      name: String(user?.full_name || user?.fullName || recipient),
+      type: String(tx.type || 'transaction').replace(/[_-]/g, ' '),
+      status,
+      amount: `$${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+      asset,
+      reference: String(tx.id || ''),
+      date: new Date(tx.created_at || tx.createdAt || Date.now()).toLocaleString('en-US'),
+      reason: reason || 'No additional reason was provided.',
+    };
+
+    await sendConfiguredEmail(
+      recipient,
+      renderEmailTemplate(template.subject, variables),
+      renderEmailTemplate(template.body, variables)
+    );
+    return { sent: true };
+  } catch (error) {
+    console.warn('[email] transaction status notification failed', error instanceof Error ? error.message : 'unknown error');
+    return {
+      sent: false,
+      error: 'The transaction was updated, but its email notification could not be sent. Check SMTP configuration.',
+    };
+  }
+};
+
+const PRIVATE_EMAIL_SETTING_KEYS = new Set([
+  EMAIL_CONFIG_SETTING_KEY,
+  EMAIL_TEMPLATE_SETTING_KEY,
+]);
+const isPrivateEmailSettingKey = (key: string) =>
+  PRIVATE_EMAIL_SETTING_KEYS.has(key) || key.startsWith(EMAIL_OAUTH_DEVICE_SETTING_PREFIX);
+const isPrivateEmailSetting = (setting: GlobalSetting) => isPrivateEmailSettingKey(setting.key);
+const emailOAuthDeviceSettingKey = (adminUid: string) =>
+  `${EMAIL_OAUTH_DEVICE_SETTING_PREFIX}${encodeURIComponent(adminUid)}`;
+interface MicrosoftDeviceAuthorization {
+  clientId: string;
+  deviceCode: string;
+  intervalSeconds: number;
+  expiresAt: number;
+  nextPollAt: number;
+}
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 app.use(cors());
@@ -3089,7 +3350,17 @@ app.put('/api/admin/transactions/:id/action', requireAdmin, async (req, res) => 
     const { id } = req.params;
     const { action, reason } = req.body;
 
-    const newStatus = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'pending';
+    if (action !== 'approve' && action !== 'reject') {
+      return res.status(400).json({ error: 'Action must be approve or reject.' });
+    }
+    const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+    if (action === 'reject' && !cleanReason) {
+      return res.status(400).json({ error: 'A reason is required to reject a transaction.' });
+    }
+    if (cleanReason.length > 1000) {
+      return res.status(400).json({ error: 'Transaction decision reason must be 1,000 characters or fewer.' });
+    }
+    const newStatus = action === 'approve' ? 'approved' : 'rejected';
 
     // Same defect as the KYC reviewer: the record was resolved from
     // transactionsStore/usersStore, which are process-local. Approving a
@@ -3108,16 +3379,17 @@ app.put('/api/admin/transactions/:id/action', requireAdmin, async (req, res) => 
     const inMemory = transactionsStore.find((t) => t.id === id);
     if (inMemory) {
       inMemory.status = newStatus;
-      inMemory.adminReason = reason || undefined;
+      inMemory.adminReason = cleanReason || undefined;
     }
 
     try {
       const { error: txErr } = await db
         .from('transactions')
-        .update({ status: newStatus, admin_reason: reason || null })
+        .update({ status: newStatus, admin_reason: cleanReason || null })
         .eq('id', id);
       if (txErr) throw txErr;
 
+      let updatedBalance: number | undefined;
       if (action === 'approve' && (tx.type === 'deposit' || tx.type === 'withdrawal')) {
         const { data: urow } = await db
           .from('users')
@@ -3163,14 +3435,16 @@ app.put('/api/admin/transactions/:id/action', requireAdmin, async (req, res) => 
           memUser.hasDepositedMinimum = hasDepositedMinimum;
         }
 
-        return res.json({
-          message: 'Transaction ' + action + 'd successfully',
-          status: newStatus,
-          balance,
-        });
+        updatedBalance = balance;
       }
 
-      return res.json({ message: 'Transaction ' + action + 'd successfully', status: newStatus });
+      const emailNotification = await sendTransactionStatusNotification(tx, newStatus, cleanReason);
+      return res.json({
+        message: 'Transaction ' + action + 'd successfully',
+        status: newStatus,
+        balance: updatedBalance,
+        emailNotification,
+      });
     } catch (err) {
       console.error('[txn] action failed', err);
       return res.status(500).json({ error: 'Could not save the transaction decision. Please retry.' });
@@ -3478,6 +3752,327 @@ app.put('/api/admin/cards/:id/action', requireAdmin, async (req, res) => {
   }
 });
 
+app.get('/api/admin/email/settings', requireAdmin, async (_req, res) => {
+  try {
+    const [config, template] = await Promise.all([
+      readStoredSmtpConfig(),
+      readTransactionEmailTemplate(),
+    ]);
+    return res.json({
+      config: config
+        ? {
+            host: config.host,
+            port: config.port,
+            secure: config.secure,
+            username: config.username,
+            authMode: config.authMode,
+            oauthClientId: config.oauthClientId || '',
+            fromName: config.fromName,
+            fromEmail: config.fromEmail,
+            replyTo: config.replyTo,
+            passwordConfigured: Boolean(
+              config.authMode === 'password'
+                ? config.passwordCiphertext
+                : config.refreshTokenCiphertext
+            ),
+          }
+        : {
+            host: '',
+            port: 587,
+            secure: false,
+            username: '',
+            authMode: 'password',
+            oauthClientId: '',
+            fromName: 'Nexo Finance',
+            fromEmail: '',
+            replyTo: '',
+            passwordConfigured: false,
+          },
+      transactionTemplate: template,
+    });
+  } catch (error) {
+    console.error('[email] settings read failed', error instanceof Error ? error.message : 'unknown error');
+    return res.status(503).json({ error: 'Email settings are unavailable. Check the database connection.' });
+  }
+});
+
+app.put('/api/admin/email/config', requireAdmin, async (req, res) => {
+  try {
+    const host = typeof req.body.host === 'string' ? req.body.host.trim() : '';
+    const port = Number(req.body.port);
+    const secure = req.body.secure === true;
+    const username = typeof req.body.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    const authMode = req.body.authMode === 'microsoft-oauth2' ? 'microsoft-oauth2' : 'password';
+    const oauthClientId = typeof req.body.oauthClientId === 'string' ? req.body.oauthClientId.trim() : '';
+    const fromName = typeof req.body.fromName === 'string' ? req.body.fromName.trim() : '';
+    const fromEmail = typeof req.body.fromEmail === 'string' ? req.body.fromEmail.trim() : '';
+    const replyTo = typeof req.body.replyTo === 'string' ? req.body.replyTo.trim() : '';
+
+    if (!host || host.length > 255 || /\s/.test(host)) {
+      return res.status(400).json({ error: 'Enter a valid SMTP host.' });
+    }
+    if (![25, 465, 587, 2525].includes(port) ||
+        (secure && port !== 465) ||
+        (port === 465 && !secure)) {
+      return res.status(400).json({ error: 'Use SMTP port 25, 465, 587, or 2525; implicit TLS requires port 465.' });
+    }
+    if (!username || username.length > 254 || !fromName || fromName.length > 100) {
+      return res.status(400).json({ error: 'SMTP username and sender name are required.' });
+    }
+    const validEmail = (value: string) => value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+    if (!validEmail(fromEmail) || (replyTo && !validEmail(replyTo))) {
+      return res.status(400).json({ error: 'Enter a valid sender email and optional reply-to address.' });
+    }
+    if (/[\r\n]/.test(fromName + fromEmail + replyTo + username)) {
+      return res.status(400).json({ error: 'Email settings cannot contain line breaks.' });
+    }
+
+    if (authMode === 'microsoft-oauth2' &&
+        (!oauthClientId || oauthClientId.length > 200 || /[\r\n\s]/.test(oauthClientId))) {
+      return res.status(400).json({ error: 'Enter a valid Microsoft application (client) ID.' });
+    }
+
+    const previous = await readStoredSmtpConfig();
+    const config: StoredSmtpEmailConfig = {
+      host,
+      port,
+      secure,
+      username,
+      authMode,
+      oauthClientId: authMode === 'microsoft-oauth2' ? oauthClientId : undefined,
+      fromName,
+      fromEmail,
+      replyTo,
+    };
+    if (authMode === 'password') {
+      if (!password && previous?.authMode === 'password' && previous.passwordCiphertext) {
+        config.passwordCiphertext = previous.passwordCiphertext;
+      } else if (password) {
+        config.passwordCiphertext = encryptEmailPassword(password);
+      } else {
+        return res.status(400).json({ error: 'SMTP password or app password is required for the initial setup.' });
+      }
+    } else if (
+      previous?.authMode === 'microsoft-oauth2' &&
+      previous.oauthClientId === oauthClientId &&
+      previous.refreshTokenCiphertext
+    ) {
+      config.refreshTokenCiphertext = previous.refreshTokenCiphertext;
+    }
+
+    await writeEmailSetting(EMAIL_CONFIG_SETTING_KEY, JSON.stringify(config), 'Encrypted SMTP email delivery settings');
+    return res.json({
+      saved: true,
+      passwordConfigured: Boolean(config.passwordCiphertext || config.refreshTokenCiphertext),
+    });
+  } catch (error) {
+    console.error('[email] settings save failed', error instanceof Error ? error.message : 'unknown error');
+    return res.status(503).json({ error: 'Email settings could not be saved. Check the database connection.' });
+  }
+});
+
+app.put('/api/admin/email/transaction-template', requireAdmin, async (req, res) => {
+  try {
+    const subject = typeof req.body.subject === 'string' ? req.body.subject.trim() : '';
+    const body = typeof req.body.body === 'string' ? req.body.body.trim() : '';
+    if (!subject || subject.length > 180 || !body || body.length > 8000) {
+      return res.status(400).json({ error: 'Provide a subject (up to 180 characters) and message (up to 8,000 characters).' });
+    }
+    if (/[\r\n]/.test(subject)) {
+      return res.status(400).json({ error: 'Email subject cannot contain line breaks.' });
+    }
+
+    const template = { subject, body };
+    await writeEmailSetting(
+      EMAIL_TEMPLATE_SETTING_KEY,
+      JSON.stringify(template),
+      'Editable transaction status email subject and message'
+    );
+    return res.json(template);
+  } catch (error) {
+    console.error('[email] template save failed', error instanceof Error ? error.message : 'unknown error');
+    return res.status(503).json({ error: 'Transaction email template could not be saved.' });
+  }
+});
+
+app.post('/api/admin/email/microsoft/device-code', requireAdmin, async (req, res) => {
+  try {
+    const config = await readStoredSmtpConfig();
+    const clientId = typeof req.body.clientId === 'string' ? req.body.clientId.trim() : '';
+    if (!config || config.authMode !== 'microsoft-oauth2' || !clientId || clientId !== config.oauthClientId) {
+      return res.status(400).json({ error: 'Save the Microsoft OAuth SMTP settings before connecting the account.' });
+    }
+
+    const response = await fetch('https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: clientId,
+        scope: 'https://outlook.office.com/SMTP.Send offline_access openid profile',
+      }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || typeof result.device_code !== 'string' ||
+        typeof result.user_code !== 'string' || typeof result.verification_uri !== 'string') {
+      console.warn('[email] Microsoft device authorization could not start');
+      return res.status(502).json({ error: 'Microsoft sign-in could not be started. Check the client ID and app registration settings.' });
+    }
+
+    const actor = (req as any).adminUser || {};
+    const adminUid = String(actor.uid || '');
+    if (!adminUid) return res.status(401).json({ error: 'Administrator identity is unavailable.' });
+    const authorization: MicrosoftDeviceAuthorization = {
+      clientId,
+      deviceCode: result.device_code,
+      intervalSeconds: Math.max(5, Number(result.interval) || 5),
+      expiresAt: Date.now() + Math.min(900, Number(result.expires_in) || 900) * 1000,
+      nextPollAt: Date.now(),
+    };
+    await writeEmailSetting(
+      emailOAuthDeviceSettingKey(adminUid),
+      encryptEmailCredential(JSON.stringify(authorization)),
+      'Temporary encrypted Microsoft SMTP authorization'
+    );
+    return res.json({
+      userCode: result.user_code,
+      verificationUri: result.verification_uri,
+      expiresIn: Math.min(900, Number(result.expires_in) || 900),
+    });
+  } catch (error) {
+    console.error('[email] Microsoft device authorization failed', error instanceof Error ? error.message : 'unknown error');
+    return res.status(503).json({ error: 'Could not reach Microsoft sign-in. Please retry.' });
+  }
+});
+
+app.post('/api/admin/email/microsoft/device-code/poll', requireAdmin, async (req, res) => {
+  try {
+    const actor = (req as any).adminUser || {};
+    const adminUid = String(actor.uid || '');
+    if (!adminUid) return res.status(401).json({ error: 'Administrator identity is unavailable.' });
+    const authorizationKey = emailOAuthDeviceSettingKey(adminUid);
+    const encryptedAuthorization = await readEmailSetting(authorizationKey);
+    let authorization: MicrosoftDeviceAuthorization | null = null;
+    if (encryptedAuthorization) {
+      try {
+        authorization = JSON.parse(decryptEmailPassword(encryptedAuthorization)) as MicrosoftDeviceAuthorization;
+      } catch {
+        await deleteEmailSetting(authorizationKey);
+        return res.status(503).json({ error: 'Microsoft sign-in state is invalid. Start account connection again.' });
+      }
+    }
+    if (!authorization) {
+      return res.status(400).json({ error: 'There is no Microsoft sign-in waiting. Start account connection again.' });
+    }
+    if (Date.now() >= authorization.expiresAt) {
+      await deleteEmailSetting(authorizationKey);
+      return res.status(410).json({ error: 'Microsoft sign-in expired. Start account connection again.' });
+    }
+    if (Date.now() < authorization.nextPollAt) {
+      return res.json({ status: 'pending', retryAfter: Math.ceil((authorization.nextPollAt - Date.now()) / 1000) });
+    }
+
+    const response = await fetch('https://login.microsoftonline.com/consumers/oauth2/v2.0/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: authorization.clientId,
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        device_code: authorization.deviceCode,
+      }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (result.error === 'authorization_pending' || result.error === 'slow_down') {
+      if (result.error === 'slow_down') authorization.intervalSeconds += 5;
+      authorization.nextPollAt = Date.now() + authorization.intervalSeconds * 1000;
+      await writeEmailSetting(
+        authorizationKey,
+        encryptEmailCredential(JSON.stringify(authorization)),
+        'Temporary encrypted Microsoft SMTP authorization'
+      );
+      return res.json({ status: 'pending', retryAfter: authorization.intervalSeconds });
+    }
+    if (!response.ok || typeof result.refresh_token !== 'string') {
+      await deleteEmailSetting(authorizationKey);
+      return res.status(400).json({ error: 'Microsoft sign-in was declined or could not be completed.' });
+    }
+
+    const config = await readStoredSmtpConfig();
+    if (!config || config.authMode !== 'microsoft-oauth2' ||
+        config.oauthClientId !== authorization.clientId) {
+      await deleteEmailSetting(authorizationKey);
+      return res.status(409).json({ error: 'Saved email settings changed during Microsoft sign-in. Please reconnect.' });
+    }
+    config.refreshTokenCiphertext = encryptEmailCredential(result.refresh_token);
+    await writeEmailSetting(EMAIL_CONFIG_SETTING_KEY, JSON.stringify(config), 'Encrypted SMTP email delivery settings');
+    await deleteEmailSetting(authorizationKey);
+    return res.json({ status: 'connected' });
+  } catch (error) {
+    console.error('[email] Microsoft sign-in polling failed', error instanceof Error ? error.message : 'unknown error');
+    return res.status(503).json({ error: 'Could not complete Microsoft sign-in. Please retry.' });
+  }
+});
+
+app.post('/api/admin/email/test-connection', requireAdmin, async (_req, res) => {
+  try {
+    const config = await readStoredSmtpConfig();
+    if (!config) return res.status(400).json({ error: 'Save SMTP settings before testing the connection.' });
+    await (await createSmtpTransport(config)).verify();
+    return res.json({ connected: true });
+  } catch (error) {
+    console.warn('[email] SMTP connection test failed', error instanceof Error ? error.message : 'unknown error');
+    return res.status(502).json({ error: 'SMTP connection failed. Check the host, port, TLS mode, username, and provider credentials.' });
+  }
+});
+
+app.post('/api/admin/email/test-send', requireAdmin, async (req, res) => {
+  try {
+    const actor = (req as any).adminUser || {};
+    if (!actor.email) return res.status(400).json({ error: 'The current administrator account has no email address.' });
+    await sendConfiguredEmail(
+      actor.email,
+      'Nexo Finance email delivery test',
+      'This test confirms that the Nexo Finance email sender is configured and can deliver messages.'
+    );
+    return res.json({ sent: true, recipient: actor.email });
+  } catch (error) {
+    console.warn('[email] test message failed', error instanceof Error ? error.message : 'unknown error');
+    return res.status(502).json({ error: 'Test email could not be sent. Check SMTP settings and sender verification.' });
+  }
+});
+
+app.post('/api/admin/email/send', requireAdmin, async (req, res) => {
+  try {
+    const userId = typeof req.body.userId === 'string' ? req.body.userId.trim() : '';
+    const subject = typeof req.body.subject === 'string' ? req.body.subject.trim() : '';
+    const body = typeof req.body.body === 'string' ? req.body.body.trim() : '';
+    if (!userId || !subject || !body || subject.length > 180 || body.length > 8000) {
+      return res.status(400).json({ error: 'Select a user and provide a subject and message.' });
+    }
+    if (/[\r\n]/.test(subject)) {
+      return res.status(400).json({ error: 'Email subject cannot contain line breaks.' });
+    }
+
+    const { data: user, error } = await db
+      .from('users')
+      .select('uid,email,full_name')
+      .eq('uid', userId)
+      .maybeSingle();
+    if (error) {
+      console.error('[email] recipient lookup failed', error.message);
+      return res.status(503).json({ error: 'Could not verify the selected user email address.' });
+    }
+    if (!user?.email) return res.status(404).json({ error: 'The selected user has no email address.' });
+
+    const message = renderEmailTemplate(body, { name: String(user.full_name || user.email) });
+    await sendConfiguredEmail(user.email, subject, message);
+    return res.json({ sent: true, recipient: user.email });
+  } catch (error) {
+    console.warn('[email] manual message failed', error instanceof Error ? error.message : 'unknown error');
+    return res.status(502).json({ error: 'Email could not be sent. Check SMTP settings and try again.' });
+  }
+});
+
 // Admin: System Rules / Settings
 app.get('/api/admin/settings', requireAdmin, async (_req, res) => {
   try {
@@ -3489,7 +4084,7 @@ app.get('/api/admin/settings', requireAdmin, async (_req, res) => {
         result = mergeStore(dbSettings, result, 'key');
       }
     } catch {}
-    return res.json(result);
+    return res.json(result.filter((setting: GlobalSetting) => !isPrivateEmailSetting(setting)));
   } catch (err) {
     return res.status(500).json({ error: 'Internal server error' });
   }
@@ -3499,6 +4094,9 @@ app.put('/api/admin/settings', requireAdmin, async (req, res) => {
   try {
     const { key, value } = req.body;
     if (!key) return res.status(400).json({ error: 'Setting key is required' });
+    if (isPrivateEmailSettingKey(key)) {
+      return res.status(400).json({ error: 'Email settings must be updated through the email configuration page.' });
+    }
 
     let setting = settingsStore.find((s) => s.key === key);
     if (setting) {
@@ -3736,7 +4334,7 @@ app.get('/api/settings/public', async (_req, res) => {
       }
     } catch {}
     res.set('Cache-Control', 'no-store');
-    return res.json(result);
+    return res.json(result.filter((setting: GlobalSetting) => !isPrivateEmailSetting(setting)));
   } catch (err) {
     return res.status(500).json({ error: 'Internal server error' });
   }

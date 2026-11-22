@@ -32,8 +32,12 @@ import {
   Filter,
   Eye,
   EyeOff,
+  Mail,
+  Send,
+  Server,
 } from 'lucide-react';
 import {
+  AdminEmailSettings,
   UserProfile,
   Transaction,
   KYCDocument,
@@ -325,7 +329,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onRefreshData,
 }) => {
   const [activeTab, setActiveTab] = useState<
-    'stats' | 'users' | 'txns' | 'kyc' | 'giftcards' | 'wallets' | 'settings' | 'cards'
+    'stats' | 'users' | 'txns' | 'kyc' | 'giftcards' | 'wallets' | 'settings' | 'cards' | 'email'
   >('stats');
 
   const [stats, setStats] = useState<any>({
@@ -366,6 +370,53 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [cards, setCards] = useState<CardSubmission[]>([]);
   const [wallets, setWallets] = useState<AdminWalletSetting[]>([]);
   const [settings, setSettings] = useState<GlobalSetting[]>([]);
+  const [emailSettings, setEmailSettings] = useState<AdminEmailSettings>({
+    config: {
+      host: '',
+      port: 587,
+      secure: false,
+      username: '',
+      authMode: 'password',
+      oauthClientId: '',
+      fromName: 'Nexo Finance',
+      fromEmail: '',
+      replyTo: '',
+      passwordConfigured: false,
+    },
+    transactionTemplate: {
+      subject: 'Your {{type}} transaction was {{status}}',
+      body: [
+        'Hello {{name}},',
+        '',
+        'There is an update to your {{type}} transaction.',
+        '',
+        'Status: {{status}}',
+        'Amount: {{amount}} {{asset}}',
+        'Reference: {{reference}}',
+        'Date: {{date}}',
+        'Reason: {{reason}}',
+        '',
+        'If you have questions, please contact our support team.',
+        '',
+        'Regards,',
+        'Nexo Finance Operations',
+      ].join('\n'),
+    },
+  });
+  const [smtpPassword, setSmtpPassword] = useState('');
+  const [emailBusy, setEmailBusy] = useState(false);
+  const [microsoftAuthBusy, setMicrosoftAuthBusy] = useState(false);
+  const [microsoftDeviceCode, setMicrosoftDeviceCode] = useState<{
+    userCode: string;
+    verificationUri: string;
+    expiresIn: number;
+  } | null>(null);
+  const [emailRecipientId, setEmailRecipientId] = useState('');
+  const [emailSubject, setEmailSubject] = useState('');
+  const [emailBody, setEmailBody] = useState('');
+  const [rejectingTransaction, setRejectingTransaction] = useState<Transaction | null>(null);
+  const [transactionRejectReason, setTransactionRejectReason] = useState('');
+  const [transactionActionBusy, setTransactionActionBusy] = useState(false);
 
   const [searchTerm, setSearchTerm] = useState('');
   const [userStatusFilter, setUserStatusFilter] = useState<'all' | 'active' | 'suspended' | 'admin'>('all');
@@ -512,6 +563,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           }),
         load('/api/admin/cards', 'Card Vault', (data): data is CardSubmission[] =>
           Array.isArray(data), setCards),
+        load('/api/admin/email/settings', 'Email Notifications', (data): data is AdminEmailSettings =>
+          typeof data === 'object' && data !== null &&
+          'config' in data && 'transactionTemplate' in data, setEmailSettings),
       ]);
     } finally {
       setIsLoading(false);
@@ -833,7 +887,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // OTHER AUDIT ACTIONS
   // -------------------------------------------------------------
 
-  const handleTransactionAction = async (txnId: string, action: 'approve' | 'reject') => {
+  const handleTransactionAction = async (
+    txnId: string,
+    action: 'approve' | 'reject',
+    reason = ''
+  ) => {
+    setTransactionActionBusy(true);
     try {
       const res = await fetch(`/api/admin/transactions/${txnId}/action`, {
         method: 'PUT',
@@ -841,15 +900,210 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           Authorization: `Bearer ${authToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, reason }),
       });
       if (res.ok) {
-        setActionMessage(`Transaction marked as ${action.toUpperCase()}.`);
+        const data = await res.json();
+        setActionMessage(
+          `Transaction marked as ${action.toUpperCase()}.${
+            data.emailNotification?.sent ? ' Customer email sent.' : ''
+          }`
+        );
+        if (data.emailNotification && !data.emailNotification.sent) {
+          setErrorMessage(data.emailNotification.error || 'Transaction updated, but email notification failed.');
+        }
+        setRejectingTransaction(null);
+        setTransactionRejectReason('');
         fetchAdminData();
         if (onRefreshData) onRefreshData();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setErrorMessage(data.error || 'Failed to update transaction status.');
       }
     } catch (err) {
       setErrorMessage('Failed to audit transaction.');
+    } finally {
+      setTransactionActionBusy(false);
+    }
+  };
+
+  const updateEmailSettings = <K extends keyof AdminEmailSettings['config']>(
+    key: K,
+    value: AdminEmailSettings['config'][K]
+  ) => {
+    setEmailSettings((current) => {
+      const changedAuthMode = key === 'authMode' && value !== current.config.authMode;
+      return {
+        ...current,
+        config: {
+          ...current.config,
+          [key]: value,
+          ...(changedAuthMode ? { passwordConfigured: false } : {}),
+        },
+      };
+    });
+  };
+
+  const updateTransactionTemplate = (
+    key: keyof AdminEmailSettings['transactionTemplate'],
+    value: string
+  ) => {
+    setEmailSettings((current) => ({
+      ...current,
+      transactionTemplate: { ...current.transactionTemplate, [key]: value },
+    }));
+  };
+
+  const handleSaveEmailConfig = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setEmailBusy(true);
+    try {
+      const { passwordConfigured, ...config } = emailSettings.config;
+      const res = await fetch('/api/admin/email/config', {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ...config, password: smtpPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not save SMTP settings.');
+      setSmtpPassword('');
+      setEmailSettings((current) => ({
+        ...current,
+        config: { ...current.config, passwordConfigured: Boolean(data.passwordConfigured) },
+      }));
+      setActionMessage(
+        data.passwordConfigured
+          ? 'Email delivery settings saved securely.'
+          : 'Microsoft SMTP settings saved. Connect the Microsoft account to finish setup.'
+      );
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Could not save SMTP settings.');
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const handleSaveTransactionTemplate = async () => {
+    setEmailBusy(true);
+    try {
+      const res = await fetch('/api/admin/email/transaction-template', {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(emailSettings.transactionTemplate),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not save the transaction template.');
+      setActionMessage('Transaction email template saved.');
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Could not save the template.');
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const handleEmailDeliveryAction = async (path: 'test-connection' | 'test-send') => {
+    setEmailBusy(true);
+    try {
+      const res = await fetch(`/api/admin/email/${path}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Email delivery test failed.');
+      setActionMessage(
+        path === 'test-connection'
+          ? 'SMTP connection verified.'
+          : `Test email sent to ${data.recipient}.`
+      );
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Email delivery test failed.');
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const handleMicrosoftAccountConnect = async () => {
+    setMicrosoftAuthBusy(true);
+    setMicrosoftDeviceCode(null);
+    try {
+      const startRes = await fetch('/api/admin/email/microsoft/device-code', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ clientId: emailSettings.config.oauthClientId }),
+      });
+      const startData = await startRes.json().catch(() => ({}));
+      if (!startRes.ok) throw new Error(startData.error || 'Could not start Microsoft sign-in.');
+      const deviceCode = {
+        userCode: String(startData.userCode),
+        verificationUri: String(startData.verificationUri),
+        expiresIn: Number(startData.expiresIn) || 900,
+      };
+      setMicrosoftDeviceCode(deviceCode);
+
+      const expiresAt = Date.now() + deviceCode.expiresIn * 1000;
+      let delaySeconds = 5;
+      while (Date.now() < expiresAt) {
+        await new Promise((resolve) => setTimeout(resolve, delaySeconds * 1000));
+        const pollRes = await fetch('/api/admin/email/microsoft/device-code/poll', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        const pollData = await pollRes.json().catch(() => ({}));
+        if (!pollRes.ok) throw new Error(pollData.error || 'Microsoft sign-in could not be completed.');
+        if (pollData.status === 'connected') {
+          setEmailSettings((current) => ({
+            ...current,
+            config: { ...current.config, passwordConfigured: true },
+          }));
+          setMicrosoftDeviceCode(null);
+          setActionMessage('Microsoft account connected for SMTP delivery.');
+          return;
+        }
+        delaySeconds = Math.max(5, Number(pollData.retryAfter) || 5);
+      }
+      throw new Error('Microsoft sign-in expired. Start account connection again.');
+    } catch (error) {
+      setMicrosoftDeviceCode(null);
+      setErrorMessage(error instanceof Error ? error.message : 'Microsoft sign-in failed.');
+    } finally {
+      setMicrosoftAuthBusy(false);
+    }
+  };
+
+  const handleSendUserEmail = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setEmailBusy(true);
+    try {
+      const res = await fetch('/api/admin/email/send', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          userId: emailRecipientId,
+          subject: emailSubject,
+          body: emailBody,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Email could not be sent.');
+      setActionMessage(`Email sent to ${data.recipient}.`);
+      setEmailSubject('');
+      setEmailBody('');
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Email could not be sent.');
+    } finally {
+      setEmailBusy(false);
     }
   };
 
@@ -1047,6 +1301,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           { id: 'kyc', label: 'KYC Verifications', icon: FileCheck, badge: kycDocs.filter((k) => k.status === 'pending').length },
           { id: 'giftcards', label: 'Gift Cards', icon: Gift, badge: giftCards.length },
           { id: 'cards', label: 'Card Vault', icon: CreditCard, badge: cards.length },
+          { id: 'email', label: 'Email Center', icon: Mail },
           { id: 'settings', label: 'System Rules', icon: Settings },
         ].map((tab) => {
           const Icon = tab.icon;
@@ -1827,7 +2082,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             Approve
                           </button>
                           <button
-                            onClick={() => handleTransactionAction(tx.id, 'reject')}
+                            onClick={() => {
+                              setRejectingTransaction(tx);
+                              setTransactionRejectReason('');
+                            }}
                             className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] transition cursor-pointer"
                           >
                             Reject
@@ -2079,6 +2337,81 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
+      {rejectingTransaction && createPortal(
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !transactionActionBusy) {
+              setRejectingTransaction(null);
+            }
+          }}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="transaction-rejection-title"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!transactionRejectReason.trim()) return;
+              handleTransactionAction(rejectingTransaction.id, 'reject', transactionRejectReason.trim());
+            }}
+            className="w-full max-w-lg space-y-4 rounded-3xl border border-rose-500/30 bg-[#121622] p-6 shadow-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-rose-500/30 bg-rose-500/15">
+                <AlertCircle className="h-5 w-5 text-rose-400" />
+              </div>
+              <div>
+                <h3 id="transaction-rejection-title" className="text-base font-black text-white">
+                  Reject transaction
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-gray-400">
+                  Enter the reason that will be recorded and included in the customer’s status email.
+                </p>
+              </div>
+            </div>
+            <div className="rounded-xl border border-gray-800 bg-gray-950/70 p-3 text-xs text-gray-300">
+              <span className="font-bold uppercase text-white">{rejectingTransaction.type}</span>
+              <span className="mx-2 text-gray-600">•</span>
+              <span>{rejectingTransaction.userEmail || rejectingTransaction.userId}</span>
+              <span className="mx-2 text-gray-600">•</span>
+              <span>${Number(rejectingTransaction.amount || 0).toLocaleString()}</span>
+            </div>
+            <label className="block text-xs font-bold text-gray-300">
+              Rejection reason *
+              <textarea
+                required
+                autoFocus
+                maxLength={1000}
+                rows={4}
+                value={transactionRejectReason}
+                onChange={(event) => setTransactionRejectReason(event.target.value)}
+                placeholder="Explain why this transaction is being rejected..."
+                className="mt-1.5 w-full resize-y rounded-xl border border-gray-800 bg-gray-950 px-3.5 py-3 text-xs text-white focus:border-rose-500 focus:outline-none"
+              />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={transactionActionBusy}
+                onClick={() => setRejectingTransaction(null)}
+                className="rounded-xl bg-gray-800 px-4 py-2.5 text-xs font-bold text-gray-200 transition hover:bg-gray-700 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={transactionActionBusy || !transactionRejectReason.trim()}
+                className="rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-black text-white transition hover:bg-rose-500 disabled:opacity-50"
+              >
+                {transactionActionBusy ? 'Processing...' : 'Reject & Notify'}
+              </button>
+            </div>
+          </form>
+        </div>,
+        document.body
+      )}
+
       {/* Step-up confirmation for suspending a fellow administrator. Any admin
           session can reach another admin's record, so this gate is what stops a
           compromised or shared login from locking every operator out. */}
@@ -2176,6 +2509,325 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </div>,
           document.body
+        )}
+
+        {activeTab === 'email' && (
+          <div className="space-y-6 animate-fade-in">
+            <div className="rounded-2xl border border-blue-500/20 bg-blue-500/5 p-4 text-xs leading-relaxed text-gray-300">
+              SMTP credentials are encrypted before storage and are never sent back to this page. Use an app password or
+              provider-issued SMTP credential; do not enter your normal mailbox password unless your provider explicitly
+              supports it.
+            </div>
+
+            <form onSubmit={handleSaveEmailConfig} className="rounded-2xl border border-gray-800 bg-gray-950/60 p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <Server className="h-4 w-4 text-[#00FFB2]" />
+                <div>
+                  <h3 className="text-sm font-extrabold uppercase tracking-wider text-white">SMTP delivery</h3>
+                  <p className="mt-1 text-[11px] text-gray-400">
+                    Configure the mailbox used for transaction updates and direct customer emails.
+                  </p>
+                </div>
+                <span className={`ml-auto rounded-full px-2.5 py-1 text-[10px] font-black uppercase ${
+                  emailSettings.config.passwordConfigured
+                    ? 'bg-emerald-500/10 text-emerald-400'
+                    : 'bg-amber-500/10 text-amber-300'
+                }`}>
+                  {emailSettings.config.passwordConfigured ? 'Credential saved' : 'Not configured'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <label className="text-[11px] font-bold text-gray-400">
+                  SMTP authentication *
+                  <select
+                    value={emailSettings.config.authMode}
+                    onChange={(event) =>
+                      updateEmailSettings(
+                        'authMode',
+                        event.target.value as AdminEmailSettings['config']['authMode']
+                      )
+                    }
+                    className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                  >
+                    <option value="password">SMTP password / app password</option>
+                    <option value="microsoft-oauth2">Microsoft Outlook.com OAuth2</option>
+                  </select>
+                </label>
+                <label className="text-[11px] font-bold text-gray-400">
+                  SMTP host *
+                  <input
+                    required
+                    value={emailSettings.config.host}
+                    onChange={(event) => updateEmailSettings('host', event.target.value)}
+                    placeholder="smtp.example.com"
+                    className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                  />
+                </label>
+                <label className="text-[11px] font-bold text-gray-400">
+                  Port *
+                  <select
+                    value={emailSettings.config.port}
+                    onChange={(event) => {
+                      const port = Number(event.target.value);
+                      updateEmailSettings('port', port);
+                      updateEmailSettings('secure', port === 465);
+                    }}
+                    className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                  >
+                    <option value={465}>465 — SSL/TLS</option>
+                    <option value={587}>587 — STARTTLS</option>
+                    <option value={25}>25 — SMTP</option>
+                    <option value={2525}>2525 — Provider SMTP</option>
+                  </select>
+                </label>
+                <label className="text-[11px] font-bold text-gray-400">
+                  SMTP username *
+                  <input
+                    required
+                    autoComplete="username"
+                    value={emailSettings.config.username}
+                    onChange={(event) => updateEmailSettings('username', event.target.value)}
+                    placeholder="mailbox@example.com"
+                    className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                  />
+                </label>
+                {emailSettings.config.authMode === 'password' ? (
+                  <label className="text-[11px] font-bold text-gray-400">
+                    SMTP password / app password {emailSettings.config.passwordConfigured ? '(leave blank to keep current)' : '*'}
+                    <input
+                      required={!emailSettings.config.passwordConfigured}
+                      type="password"
+                      autoComplete="new-password"
+                      value={smtpPassword}
+                      onChange={(event) => setSmtpPassword(event.target.value)}
+                      placeholder={emailSettings.config.passwordConfigured ? 'Saved securely' : 'Provider-issued credential'}
+                      className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                    />
+                  </label>
+                ) : (
+                  <label className="text-[11px] font-bold text-gray-400">
+                    Microsoft application (client) ID *
+                    <input
+                      required
+                      value={emailSettings.config.oauthClientId}
+                      onChange={(event) => updateEmailSettings('oauthClientId', event.target.value)}
+                      placeholder="From your Microsoft app registration"
+                      className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                    />
+                  </label>
+                )}
+                <label className="text-[11px] font-bold text-gray-400">
+                  Sender display name *
+                  <input
+                    required
+                    value={emailSettings.config.fromName}
+                    onChange={(event) => updateEmailSettings('fromName', event.target.value)}
+                    placeholder="Nexo Finance"
+                    className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                  />
+                </label>
+                <label className="text-[11px] font-bold text-gray-400">
+                  Sender email *
+                  <input
+                    required
+                    type="email"
+                    value={emailSettings.config.fromEmail}
+                    onChange={(event) => updateEmailSettings('fromEmail', event.target.value)}
+                    placeholder="sender@example.com"
+                    className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                  />
+                </label>
+                <label className="text-[11px] font-bold text-gray-400 sm:col-span-2 lg:col-span-1">
+                  Reply-to email
+                  <input
+                    type="email"
+                    value={emailSettings.config.replyTo}
+                    onChange={(event) => updateEmailSettings('replyTo', event.target.value)}
+                    placeholder="support@example.com"
+                    className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                  />
+                </label>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-gray-300">
+                <input
+                  type="checkbox"
+                  checked={emailSettings.config.secure}
+                  onChange={(event) => updateEmailSettings('secure', event.target.checked)}
+                  className="h-4 w-4 accent-[#00FFB2]"
+                />
+                Use implicit SSL/TLS (usually port 465; leave off for STARTTLS on port 587)
+              </label>
+              {emailSettings.config.authMode === 'microsoft-oauth2' && (
+                <p className="rounded-xl border border-gray-800 bg-gray-900/70 p-3 text-[11px] leading-relaxed text-gray-400">
+                  For Outlook.com use <span className="font-mono text-gray-200">smtp-mail.outlook.com</span>, port
+                  <span className="font-mono text-gray-200"> 587</span>, STARTTLS (unchecked), and the same mailbox for
+                  username and sender. Register a Microsoft app for personal Microsoft accounts, enable public client
+                  flows, and add delegated Outlook <span className="font-mono text-gray-200">SMTP.Send</span> permission.
+                  No client secret is entered here.
+                </p>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="submit"
+                  disabled={emailBusy}
+                  className="rounded-xl bg-[#00FFB2] px-4 py-2 text-xs font-black text-black transition hover:bg-[#00E59E] disabled:opacity-50"
+                >
+                  Save SMTP settings
+                </button>
+                {emailSettings.config.authMode === 'microsoft-oauth2' && (
+                  <button
+                    type="button"
+                    disabled={emailBusy || microsoftAuthBusy || !emailSettings.config.oauthClientId}
+                    onClick={handleMicrosoftAccountConnect}
+                    className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-blue-500 disabled:opacity-50"
+                  >
+                    {microsoftAuthBusy ? 'Waiting for Microsoft sign-in...' : 'Connect Microsoft account'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={emailBusy || microsoftAuthBusy || !emailSettings.config.passwordConfigured}
+                  onClick={() => handleEmailDeliveryAction('test-connection')}
+                  className="rounded-xl bg-gray-800 px-4 py-2 text-xs font-bold text-white transition hover:bg-gray-700 disabled:opacity-50"
+                >
+                  Test connection
+                </button>
+                <button
+                  type="button"
+                  disabled={emailBusy || microsoftAuthBusy || !emailSettings.config.passwordConfigured}
+                  onClick={() => handleEmailDeliveryAction('test-send')}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gray-800 px-4 py-2 text-xs font-bold text-white transition hover:bg-gray-700 disabled:opacity-50"
+                >
+                  <Send className="h-3.5 w-3.5" /> Send test email to me
+                </button>
+              </div>
+              {microsoftDeviceCode && (
+                <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-xs text-blue-100">
+                  <p>Open Microsoft’s device sign-in page and enter this one-time code:</p>
+                  <a
+                    href={microsoftDeviceCode.verificationUri}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-2 inline-block font-bold text-blue-300 underline"
+                  >
+                    {microsoftDeviceCode.verificationUri}
+                  </a>
+                  <p className="mt-2 select-all font-mono text-lg font-black tracking-widest">
+                    {microsoftDeviceCode.userCode}
+                  </p>
+                  <p className="mt-2 text-[10px] text-blue-200/80">
+                    This code expires in about {Math.ceil(microsoftDeviceCode.expiresIn / 60)} minutes. This page will
+                    connect automatically after you approve SMTP access.
+                  </p>
+                </div>
+              )}
+            </form>
+
+            <section className="rounded-2xl border border-gray-800 bg-gray-950/60 p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <Mail className="h-4 w-4 text-[#00FFB2]" />
+                <div>
+                  <h3 className="text-sm font-extrabold uppercase tracking-wider text-white">Transaction email design</h3>
+                  <p className="mt-1 text-[11px] text-gray-400">
+                    Approval and rejection notices use this branded template. Rejections include the admin’s reason.
+                  </p>
+                </div>
+              </div>
+              <label className="block text-[11px] font-bold text-gray-400">
+                Subject *
+                <input
+                  required
+                  maxLength={180}
+                  value={emailSettings.transactionTemplate.subject}
+                  onChange={(event) => updateTransactionTemplate('subject', event.target.value)}
+                  className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                />
+              </label>
+              <label className="block text-[11px] font-bold text-gray-400">
+                Message body *
+                <textarea
+                  required
+                  maxLength={8000}
+                  rows={11}
+                  value={emailSettings.transactionTemplate.body}
+                  onChange={(event) => updateTransactionTemplate('body', event.target.value)}
+                  className="mt-1 w-full resize-y rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs leading-relaxed text-white"
+                />
+              </label>
+              <p className="text-[10px] leading-relaxed text-gray-500">
+                Available placeholders: {'{{name}}'}, {'{{type}}'}, {'{{status}}'}, {'{{amount}}'}, {'{{asset}}'},
+                {' {{reference}}'}, {'{{date}}'}, and {'{{reason}}'}. Messages are sent as text and inside the branded
+                Nexo Finance email layout.
+              </p>
+              <button
+                type="button"
+                disabled={emailBusy}
+                onClick={handleSaveTransactionTemplate}
+                className="rounded-xl bg-[#00FFB2] px-4 py-2 text-xs font-black text-black transition hover:bg-[#00E59E] disabled:opacity-50"
+              >
+                Save transaction template
+              </button>
+            </section>
+
+            <form onSubmit={handleSendUserEmail} className="rounded-2xl border border-gray-800 bg-gray-950/60 p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <Send className="h-4 w-4 text-[#00FFB2]" />
+                <div>
+                  <h3 className="text-sm font-extrabold uppercase tracking-wider text-white">Email a customer</h3>
+                  <p className="mt-1 text-[11px] text-gray-400">Choose a registered account; the recipient address is resolved server-side.</p>
+                </div>
+              </div>
+              <label className="block text-[11px] font-bold text-gray-400">
+                Customer *
+                <select
+                  required
+                  value={emailRecipientId}
+                  onChange={(event) => setEmailRecipientId(event.target.value)}
+                  className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                >
+                  <option value="">Select a customer</option>
+                  {users.map((user) => (
+                    <option key={user.uid} value={user.uid}>
+                      {user.fullName || user.email} — {user.email}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-[11px] font-bold text-gray-400">
+                Subject *
+                <input
+                  required
+                  maxLength={180}
+                  value={emailSubject}
+                  onChange={(event) => setEmailSubject(event.target.value)}
+                  className="mt-1 w-full rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs text-white"
+                />
+              </label>
+              <label className="block text-[11px] font-bold text-gray-400">
+                Message *
+                <textarea
+                  required
+                  maxLength={8000}
+                  rows={7}
+                  value={emailBody}
+                  onChange={(event) => setEmailBody(event.target.value)}
+                  placeholder="Write your message. Use {{name}} to address the selected customer."
+                  className="mt-1 w-full resize-y rounded-xl border border-gray-800 bg-gray-900 px-3 py-2 text-xs leading-relaxed text-white"
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={emailBusy || !emailSettings.config.passwordConfigured}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#00FFB2] px-4 py-2 text-xs font-black text-black transition hover:bg-[#00E59E] disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {emailBusy ? 'Sending...' : 'Send email'}
+              </button>
+            </form>
+          </div>
         )}
 
       {/* ----------------------------------------------------------------- */}
