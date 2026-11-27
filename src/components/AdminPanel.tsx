@@ -2352,7 +2352,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             aria-labelledby="transaction-rejection-title"
             onSubmit={(event) => {
               event.preventDefault();
-              if (!transactionRejectReason.trim()) return;
               handleTransactionAction(rejectingTransaction.id, 'reject', transactionRejectReason.trim());
             }}
             className="w-full max-w-lg space-y-4 rounded-3xl border border-rose-500/30 bg-[#121622] p-6 shadow-2xl"
@@ -2366,7 +2365,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   Reject transaction
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-gray-400">
-                  Enter the reason that will be recorded and included in the customer’s status email.
+                  Add an optional reason to record and include in the customer’s status email.
                 </p>
               </div>
             </div>
@@ -2378,15 +2377,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <span>${Number(rejectingTransaction.amount || 0).toLocaleString()}</span>
             </div>
             <label className="block text-xs font-bold text-gray-300">
-              Rejection reason *
+              Rejection reason (optional)
               <textarea
-                required
                 autoFocus
                 maxLength={1000}
                 rows={4}
                 value={transactionRejectReason}
                 onChange={(event) => setTransactionRejectReason(event.target.value)}
-                placeholder="Explain why this transaction is being rejected..."
+                placeholder="Optional: explain why this transaction is being rejected..."
                 className="mt-1.5 w-full resize-y rounded-xl border border-gray-800 bg-gray-950 px-3.5 py-3 text-xs text-white focus:border-rose-500 focus:outline-none"
               />
             </label>
@@ -2401,7 +2399,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={transactionActionBusy || !transactionRejectReason.trim()}
+                disabled={transactionActionBusy}
                 className="rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-black text-white transition hover:bg-rose-500 disabled:opacity-50"
               >
                 {transactionActionBusy ? 'Processing...' : 'Reject & Notify'}
@@ -2513,12 +2511,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
         {activeTab === 'email' && (
           <div className="space-y-6 animate-fade-in">
-            <div className="rounded-2xl border border-blue-500/20 bg-blue-500/5 p-4 text-xs leading-relaxed text-gray-300">
-              SMTP credentials are encrypted before storage and are never sent back to this page. Use an app password or
-              provider-issued SMTP credential; do not enter your normal mailbox password unless your provider explicitly
-              supports it.
-            </div>
-
             <form onSubmit={handleSaveEmailConfig} className="rounded-2xl border border-gray-800 bg-gray-950/60 p-5 space-y-4">
               <div className="flex items-center gap-2">
                 <Server className="h-4 w-4 text-[#00FFB2]" />

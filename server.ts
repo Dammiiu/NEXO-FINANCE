@@ -3354,9 +3354,6 @@ app.put('/api/admin/transactions/:id/action', requireAdmin, async (req, res) => 
       return res.status(400).json({ error: 'Action must be approve or reject.' });
     }
     const cleanReason = typeof reason === 'string' ? reason.trim() : '';
-    if (action === 'reject' && !cleanReason) {
-      return res.status(400).json({ error: 'A reason is required to reject a transaction.' });
-    }
     if (cleanReason.length > 1000) {
       return res.status(400).json({ error: 'Transaction decision reason must be 1,000 characters or fewer.' });
     }
